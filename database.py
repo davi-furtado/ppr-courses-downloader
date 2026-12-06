@@ -310,7 +310,7 @@ class CourseImporter:
         course_id = self.db.add_course(course_name, course_slug)
 
         # Find all text and audio files
-        txt_files = list(course_path.glob("*.txt"))
+        txt_files = list(course_path.glob("*.md"))
         mp3_files = list(course_path.glob("*.mp3"))
 
         # Create a mapping of lesson numbers to files
@@ -341,7 +341,7 @@ class CourseImporter:
             transcript_content: Optional[str] = None
             if "txt" in lesson_data:
                 try:
-                    with open(lesson_data["txt"], "r") as f:
+                    with open(lesson_data["txt"], "r", encoding="utf-8") as f:
                         transcript_content = f.read()
                 except Exception as e:
                     print(f"  Error reading {lesson_data['txt'].name}: {e}")

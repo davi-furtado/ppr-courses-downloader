@@ -21,7 +21,10 @@ It consists of the following components:
 - ✔ Download content:
   + *Single course*
   + *All platform courses*
-- ✔ Extract and format lesson text into `.txt` files
+- ✔ Save the lesson text as markdown (`.md`) files, keeping the formatting of the
+  site (bold, italic, quotes, links), with the lesson title and the course
+- ✔ `--texts-only` mode: downloads only the missing lesson texts of an already
+  downloaded folder
 - ✔ Download class audio files
 - ✔ Download the PDF study materials offered in some classes (saved in
   `materiais/` inside each course folder, named "N. name.pdf" with N the
@@ -81,6 +84,16 @@ Use `main.py` to download the courses to your local drive (default folder is
 ```bash
 uv run main.py --all-courses
 ```
+
+### Download only the lesson texts
+
+```bash
+uv run main.py --texts-only
+```
+
+Goes through every course and saves, as markdown, the text of the lessons that
+do not have a `.md` file yet. Audio, PDFs and the already downloaded files are
+left untouched.
 
 ### Download a SINGLE course
 
@@ -193,14 +206,14 @@ enabled.
    + Logs in (using saved cookies when possible), selects the first profile,
      and retrieves course URLs.
    + Iterates through lessons, downloading `.mp3` files and extracting text to
-     `.txt` files.
+     `.md` files.
    + Saves files in one folder per course, named after the course URL (e.g.,
-     `downloads/course-link-here/01. Lesson_Title.txt`).
+     `downloads/course-link-here/01. Lesson_Title.md`).
    + Creates a `.complete` file in the course folder when the course finishes.
 
 2. **Database Manager (`database.py`)**:
    + **Import**: Reads each course folder inside the chosen directory.
-   + **Indexing**: Reads `.txt` files and stores content in a SQLite Virtual
+   + **Indexing**: Reads `.md` files and stores content in a SQLite Virtual
      Table (FTS5) for fast searching.
    + **Querying**: Allows you to find exactly which lessons a specific topic
      was mentioned in (based on the text summary).

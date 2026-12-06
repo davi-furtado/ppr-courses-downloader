@@ -7,6 +7,7 @@ from selenium.webdriver.chrome.options import Options
 from selenium.common.exceptions import TimeoutException
 
 from bs4 import BeautifulSoup
+from markdownify import markdownify
 import re
 from datetime import datetime
 
@@ -16,7 +17,7 @@ import json
 import os
 import shutil
 from typing import Literal
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import questionary
 
@@ -386,12 +387,12 @@ class CourseScraper:
 
     def class_text_filename(self, class_name: str) -> str:
         """
-        Name of the .txt file saved for a class.
+        Name of the .md file saved for a class.
 
-        Keeps one space after the class number ("34. O_valor_da_sinceridade.txt");
+        Keeps one space after the class number ("34. O_valor_da_sinceridade.md");
         the remaining spaces become underscores.
         """
-        filename = self.sanitize_filename(f"{class_name}.txt")
+        filename = self.sanitize_filename(f"{class_name}.md")
         if not filename[0].isdigit():
             filename = "00. " + filename
         # Needs whitespace after the dot, so "1.5 Foo" is not split
@@ -401,18 +402,25 @@ class CourseScraper:
             return f"{number}. {title.replace(' ', '_')}"
         return filename.replace(" ", "_")
 
-    def legacy_class_text_filename(self, class_name: str) -> str:
-        """Name used before the space after the number was introduced."""
-        filename = self.sanitize_filename(f"{class_name}.txt")
-        filename = (
-            ("00." + filename)
-            if not filename[0].isdigit()
-            else filename.replace(". ", ".")
-        )
-        return filename.replace(" ", "_")
+    @staticmethod
+    def html_to_markdown(element, base_url: str) -> str:
+        """
+        Convert the html of a class text to markdown, keeping the formatting of
+        the site (bold, italic, quotes, lists, links...). Relative links become
+        absolute so they keep working outside the site.
+        """
+        for tag in element(["script", "style"]):
+            tag.decompose()
+        for link in element.find_all("a", href=True):
+            link["href"] = urljoin(base_url, link["href"])
+        text = markdownify(str(element), heading_style="ATX", bullets="-")
+        text = text.replace("\xa0", " ")
+        # Blank lines may carry trailing spaces; never keep more than one empty line
+        text = re.sub(r"[ \t]+\n", "\n", text)
+        return re.sub(r"\n{3,}", "\n\n", text).strip()
 
-    def download_class_summary(self, class_num: int, class_name: str) -> None:
-        """Extract and save class text content to .txt file"""
+    def download_class_summary(self, class_num: int, class_name: str) -> bool:
+        """Save the text of the class as a markdown file. True if it was saved."""
         try:
             self.log("Starting class text extraction")
 
@@ -421,89 +429,98 @@ class CourseScraper:
                 EC.presence_of_element_located((By.CLASS_NAME, "lesson-content__text"))
             )
 
+            # The article is filled in after the container shows up
+            try:
+                WebDriverWait(self.driver, self.MIN_WAIT_TIME).until(
+                    lambda d: d.execute_script(
+                        "var a = document.querySelector('.lesson-content__text article.editor');"
+                        " return !!a && a.textContent.trim().length > 0;"
+                    )
+                )
+            except TimeoutException:
+                self.log("Class article is empty or did not load", level="WARNING")
+
             self.log("Class content loaded, processing HTML")
 
-            # Get page HTML
-            page_source = self.driver.page_source
-            soup = BeautifulSoup(page_source, "html.parser")
-
-            # Find lesson-content__text div
+            soup = BeautifulSoup(self.driver.page_source, "html.parser")
             lesson_content = soup.find("div", class_="lesson-content__text")
-
             if not lesson_content:
                 self.log("Could not find lesson-content__text div", level="ERROR")
-                return
+                return False
 
-            # Extract lesson title
             title_element = lesson_content.find("h2", class_="lesson-text__title")
             title = (
                 title_element.get_text(strip=True)
                 if title_element
-                else "untitled_lesson"
+                else class_name or "untitled_lesson"
             )
             self.log(f"Extracted title: {title}")
 
-            # Extract theme
             theme_element = lesson_content.find("span", class_="lesson-text__theme")
-            theme = theme_element.get_text(strip=True) if theme_element else ""
+            course = theme_element.get_text(strip=True) if theme_element else ""
 
-            # Extract description
             description_element = lesson_content.find(
                 "div", class_="lesson-text__description"
             )
             description = (
-                description_element.get_text(strip=True) if description_element else ""
+                self.html_to_markdown(description_element, self.driver.current_url)
+                if description_element
+                else ""
             )
 
-            # Extract article content
             article = lesson_content.find("article", class_="editor")
-
             if not article:
                 self.log("Could not find article content", level="ERROR")
-                return
+                return False
+            content = self.html_to_markdown(article, self.driver.current_url)
+            if not content and not description:
+                self.log("Class text is empty, not saved", level="WARNING")
+                return False
 
-            # Remove scripts and styles
-            for script in article(["script", "style"]):
-                script.decompose()
+            # Class number as shown by the site ("34."), the position otherwise
+            number_match = re.match(r"\s*(\d+)\.\s", class_name)
+            number = int(number_match.group(1)) if number_match else class_num
 
-            # Get all text formatted
-            paragraphs = article.find_all("p")
-            content_text = "\n\n".join([p.get_text(strip=True) for p in paragraphs])
-
-            self.log(
-                f"Text extracted: {len(content_text)} characters, {len(paragraphs)} paragraphs"
+            front_matter = "\n".join(
+                [
+                    "---",
+                    f"titulo: {json.dumps(title, ensure_ascii=False)}",
+                    f"curso: {json.dumps(course, ensure_ascii=False)}",
+                    f"aula: {number}",
+                    f"url: {json.dumps(self.driver.current_url)}",
+                    "---",
+                ]
             )
-
-            # Build final text
-            full_text = f"{theme}\n\n"
-            full_text += f"{title}\n"
-            full_text += "=" * len(title) + "\n\n"
-
+            parts = [front_matter, f"# {title}"]
+            if course:
+                parts.append(f"**Curso:** {course}")
             if description:
-                full_text += f"{description}\n\n"
-                full_text += "-" * 80 + "\n\n"
+                parts.append(description)
+            if content:
+                parts.append("---")
+                parts.append(content)
+            full_text = "\n\n".join(parts) + "\n"
 
-            full_text += content_text
+            self.log(f"Text converted: {len(content)} characters of markdown")
 
-            # Create filename
             filename = self.class_text_filename(class_name)
             filepath = os.path.join(self.current_download_dir, filename)
-
-            # Save file
             with open(filepath, "w", encoding="utf-8") as f:
                 f.write(full_text)
 
             self.log(f"Text saved successfully to: {filename}", level="SUCCESS")
+            return True
 
         except Exception as e:
             self.log("Error downloading class summary", e, level="ERROR")
+            return False
 
     def get_class_material(
         self,
         class_info: tuple[str, str],
         class_num: int,
         first_time: bool = False,
-    ) -> None:
+    ) -> bool:
         """Navigate to class URL and download materials"""
         class_name = class_info[0]
         class_url = class_info[1]
@@ -524,8 +541,9 @@ class CourseScraper:
                 pass
 
         self.download_class_audio()
-        self.download_class_summary(class_num, class_name)
+        text_saved = self.download_class_summary(class_num, class_name)
         self.download_class_downloadables(class_name)
+        return text_saved
 
     def get_all_classes_links(self, course_url: str) -> list[tuple[str, str]]:
         """Get all class URLs from a course"""
@@ -666,12 +684,8 @@ class CourseScraper:
             pending = [
                 (index, info)
                 for index, info in all_classes
-                if not any(
-                    os.path.exists(os.path.join(course_dir, name))
-                    for name in (
-                        self.class_text_filename(info[0]),
-                        self.legacy_class_text_filename(info[0]),
-                    )
+                if not os.path.exists(
+                    os.path.join(course_dir, self.class_text_filename(info[0]))
                 )
             ]
             self.log(
@@ -679,9 +693,13 @@ class CourseScraper:
                 f"classes already downloaded, {len(pending)} missing"
             )
 
+        text_failures: list[str] = []
         for position, (index, class_info) in enumerate(pending, start=1):
             self.log(f"Processing class {index}/{len(classes_info)}")
-            self.get_class_material(class_info, index, first_time=(position == 1))
+            if not self.get_class_material(
+                class_info, index, first_time=(position == 1)
+            ):
+                text_failures.append(class_info[0])
             time.sleep(1)
 
         if resume and not materials_done:
@@ -693,6 +711,16 @@ class CourseScraper:
                 self.driver.get(class_info[1])
                 self.download_class_downloadables(class_info[0])
                 time.sleep(1)
+
+        if text_failures:
+            # No completion marker: the course stays "partial" and a resume
+            # fetches the missing texts
+            self.log(
+                f"{len(text_failures)} class text(s) not saved, course left "
+                f"incomplete: {', '.join(text_failures)}",
+                level="ERROR",
+            )
+            return
 
         # Only reached if the loop was not interrupted by an error
         for path in (marker_path, materials_marker):
@@ -772,6 +800,52 @@ class CourseScraper:
             time.sleep(1)
 
         self.log("All courses download completed!", level="SUCCESS")
+
+    def download_texts_only(self, courses_url: str = COURSES_URL) -> None:
+        """
+        Download only the markdown text of the classes that do not have it yet,
+        in every course. Audio, pdfs and the completion markers are not touched,
+        so it can be run over a folder that was already downloaded.
+        """
+        self.log("Starting download of the class texts only")
+        urls = [u for u in self.get_all_courses_links(courses_url) if u]
+
+        failed: list[str] = []
+        for index, url in enumerate(urls, start=1):
+            course_name = self.course_name_from_url(url)
+            course_dir = self.course_dir_for(course_name)
+
+            # Courses not fully downloaded must go through the normal download,
+            # otherwise their missing audio would be mistaken for done
+            if self.get_course_status(course_name) != "complete":
+                self.log(
+                    f"Course not fully downloaded, skipped: {course_name}",
+                    level="WARNING",
+                )
+                continue
+            self.current_download_dir = course_dir
+
+            self.log(f"Course {index}/{len(urls)}: {course_name}")
+            try:
+                classes = self.get_all_classes_links(url)
+                for number, (class_name, class_url) in enumerate(classes, start=1):
+                    filename = self.class_text_filename(class_name)
+                    if os.path.exists(os.path.join(course_dir, filename)):
+                        continue
+                    self.log(f"Class {number}/{len(classes)}: {class_name}")
+                    self.driver.get(class_url)
+                    if not self.download_class_summary(number, class_name):
+                        failed.append(f"{course_name}: {class_name}")
+                    time.sleep(1)
+            except Exception as e:
+                self.log(f"Course failed: {course_name}", e, level="ERROR")
+                failed.append(f"{course_name}: course")
+
+        if failed:
+            self.log(f"{len(failed)} class text(s) failed:", level="ERROR")
+            for item in failed:
+                self.log(f"  {item}", level="ERROR")
+        self.log("Class texts download completed!", level="SUCCESS")
 
     def go_to_courses_page(self, courses_url: str = COURSES_URL) -> None:
         """Leave the browser on the courses page."""

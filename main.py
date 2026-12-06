@@ -4,11 +4,11 @@ from sys import argv
 
 def main() -> None:
     if not (
-        (len(argv) == 2 and argv[1] == "--all-courses")
+        (len(argv) == 2 and argv[1] in ("--all-courses", "--texts-only"))
         or (len(argv) == 3 and argv[1] == "--course")
     ):
         print(
-            """-> Please use one of the following commands:\n>>> main.py --all-courses\n>>> main.py --course [course link]"""
+            """-> Please use one of the following commands:\n>>> main.py --all-courses\n>>> main.py --texts-only\n>>> main.py --course [course link]"""
         )
         return
 
@@ -18,6 +18,8 @@ def main() -> None:
     try:
         if argv[1] == "--all-courses":
             scraper.download_all_courses(COURSES_URL)
+        elif argv[1] == "--texts-only":
+            scraper.download_texts_only(COURSES_URL)
         else:
             scraper.download_course(argv[2])
     finally:
