@@ -23,10 +23,11 @@ It consists of the following components:
   + *All platform courses*
 - ✔ Save the lesson text as markdown (`.md`) files, keeping the formatting of the
   site (bold, italic, quotes, links), with the lesson title and the course
-- ✔ Save the presentation of each course as `0. Apresentação_do_curso.md` (first
+- ✔ Save the presentation of each course as `0. Apresentação do curso.md` (first
   file of the folder): course link, presentation text, table of contents with
   sections and classes, and the list of the files of the course
-- ✔ Fix the accents of the audio file names (`Ce-CC-81u` becomes `Céu`)
+- ✔ Standard file names: `N. Title` without leading zeros, hyphens or underscores,
+  for the lesson text and audio (same name, `.md` and `.mp3`) and the PDFs
 - ✔ `--texts-only` mode: downloads only the missing lesson texts of an already
   downloaded folder
 - ✔ Download class audio files
@@ -212,7 +213,7 @@ enabled.
    + Iterates through lessons, downloading `.mp3` files and extracting text to
      `.md` files.
    + Saves files in one folder per course, named after the course URL (e.g.,
-     `downloads/course-link-here/01. Lesson_Title.md`).
+     `downloads/course-link-here/1. Lesson Title.md`).
    + Creates a `.complete` file in the course folder when the course finishes.
 
 2. **Database Manager (`database.py`)**:

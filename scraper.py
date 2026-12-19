@@ -37,8 +37,12 @@ STAGING_DIR = ".downloading"
 MATERIALS_MARKER = ".materials"
 
 # Presentation of a course, saved in its folder
-COURSE_INTRO_FILENAME = "0. Apresentação_do_curso.md"
-LEGACY_COURSE_INTRO_FILENAME = "Apresentação_do_curso.md"
+COURSE_INTRO_FILENAME = "0. Apresentação do curso.md"
+# Names used by previous versions, removed when the index is written
+LEGACY_COURSE_INTRO_FILENAMES = (
+    "0. Apresentação_do_curso.md",
+    "Apresentação_do_curso.md",
+)
 
 CourseStatus = Literal["new", "partial", "complete"]
 ExistingPolicy = Literal["resume", "replace_all", "ask"]
@@ -221,8 +225,8 @@ class CourseScraper:
         self.save_cookies()
         self.log("Manual login completed successfully", level="SUCCESS")
 
-    def download_class_audio(self) -> None:
-        """Download audio file from class"""
+    def download_class_audio(self) -> bool:
+        """Start the audio download of the class. True if the button was clicked."""
         try:
             self.log("Searching for audio button")
             WebDriverWait(self.driver, self.MAX_WAIT_TIME).until(
@@ -235,8 +239,10 @@ class CourseScraper:
             )
             audio_button.click()
             self.log("Audio download started", level="SUCCESS")
+            return True
         except Exception as e:
             self.log("Could not find audio button", e, level="ERROR")
+            return False
 
     def set_download_dir(self, path: str) -> None:
         """Change the folder where Chrome saves new downloads."""
@@ -314,7 +320,11 @@ class CourseScraper:
                 os.remove(path)
                 removed += 1
                 continue
-            final_name = f"{prefix} {name}" if prefix else name
+            stem, ext = os.path.splitext(name)
+            stem = re.sub(r"\.(docx?|pptx?|xlsx?)$", "", stem, flags=re.I)
+            final_name = self.clean_name(stem) + ext
+            if prefix:
+                final_name = f"{prefix} {final_name}"
             shutil.move(path, self.unique_path(materials_dir, final_name))
             known.add(digest)
         if removed:
@@ -390,22 +400,43 @@ class CourseScraper:
         filename = filename.strip()
         return filename[:200]  # Limit filename length
 
-    def class_text_filename(self, class_name: str) -> str:
-        """
-        Name of the .md file saved for a class.
+    def clean_name(self, name: str) -> str:
+        """Name without hyphens and underscores: they become single spaces."""
+        name = self.sanitize_filename(name)
+        return " ".join(name.replace("-", " ").replace("_", " ").split())
 
-        Keeps one space after the class number ("34. O_valor_da_sinceridade.md");
-        the remaining spaces become underscores.
+    def standard_name(self, class_name: str) -> str:
         """
-        filename = self.sanitize_filename(f"{class_name}.md")
-        if not filename[0].isdigit():
-            filename = "00. " + filename
-        # Needs whitespace after the dot, so "1.5 Foo" is not split
-        match = re.match(r"^(\d+)\.\s+(.*)$", filename)
+        File name (without extension) of a class: "N. Title", where N has no
+        leading zeros and the title has neither hyphens nor underscores. A class
+        without number gets 0.
+        """
+        text = self.clean_name(class_name)
+        # "1.5 Foo" is a title, not the number 1
+        match = re.match(r"^(\d+)\.(?!\d)\s*(.*)$", text)
         if match:
-            number, title = match.groups()
-            return f"{number}. {title.replace(' ', '_')}"
-        return filename.replace(" ", "_")
+            name = f"{int(match.group(1))}. {match.group(2)}".rstrip()
+            if not match.group(2):
+                name += " Sem título"
+        else:
+            name = f"0. {text}".rstrip() if text else "0. Sem título"
+        # The course index has its own file
+        if name + ".md" == COURSE_INTRO_FILENAME:
+            name += " (aula)"
+        return name
+
+    def class_text_filename(self, class_name: str) -> str:
+        """Name of the .md file saved for a class ("34. O valor da sinceridade.md")."""
+        return self.standard_name(class_name) + ".md"
+
+    def class_audio_filename(self, class_name: str) -> str:
+        """Name of the audio of a class: the same as its text, with .mp3."""
+        return self.standard_name(class_name) + ".mp3"
+
+    @staticmethod
+    def natural_key(name: str) -> list:
+        """Sort key that puts "2." before "10."."""
+        return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name)]
 
     @staticmethod
     def html_to_markdown(element, base_url: str) -> str:
@@ -483,7 +514,7 @@ class CourseScraper:
                 return False
 
             # Class number as shown by the site ("34."), the position otherwise
-            number_match = re.match(r"\s*(\d+)\.\s", class_name)
+            number_match = re.match(r"\s*(\d+)\.(?!\d)", class_name)
             number = int(number_match.group(1)) if number_match else class_num
 
             front_matter = "\n".join(
@@ -520,39 +551,56 @@ class CourseScraper:
             self.log("Error downloading class summary", e, level="ERROR")
             return False
 
-    @staticmethod
-    def decode_audio_filename(name: str) -> str:
+    def rename_new_audio(
+        self, course_dir: str, before: set[str], class_name: str
+    ) -> None:
         """
-        Chrome saves the audio with the name sent by the server, where the
-        accents come as UTF-8 bytes written "-CC-A7" ("Tentac-CC-A7a-CC-83o").
-        Turn them back into characters ("Tentação").
+        Chrome saves the audio with the name sent by the server (with broken
+        accents and numbering). Rename the one downloaded for this class to the
+        name of its text. `before` is the content of the folder before the
+        download started. Call it only when the audio download was started.
         """
 
-        def decode(match: re.Match[str]) -> str:
-            raw = bytes.fromhex(match.group().replace("-", ""))
+        def new_audios() -> list[str]:
+            return [
+                n
+                for n in os.listdir(course_dir)
+                if n.endswith(".mp3") and n not in before
+            ]
+
+        # Wait for the file to show up and for the download to finish
+        deadline = time.time() + 180
+        while time.time() < deadline:
+            partial = any(n.endswith(".crdownload") for n in os.listdir(course_dir))
+            if new_audios() and not partial:
+                break
+            time.sleep(0.5)
+
+        found = new_audios()
+        if len(found) != 1:
+            self.log(
+                f"{len(found)} new audio file(s) for class '{class_name}', not renamed",
+                level="WARNING",
+            )
+            return
+
+        source = os.path.join(course_dir, found[0])
+        target = os.path.join(course_dir, self.class_audio_filename(class_name))
+        for attempt in range(2):
             try:
-                text = raw.decode("utf-8")
-            except UnicodeDecodeError:
-                return match.group()
-            return text if raw[0] >= 0xC2 else match.group()
-
-        fixed = re.sub(r"(?:-[0-9A-F]{2})+", decode, name)
-        return unicodedata.normalize("NFC", fixed)
-
-    def fix_audio_filenames(self, folder: str) -> None:
-        """Fix the accents of the audio names in the folder."""
-        for name in os.listdir(folder):
-            if not name.endswith(".mp3"):
-                continue
-            fixed = self.decode_audio_filename(name)
-            if fixed == name:
-                continue
-            target = os.path.join(folder, fixed)
-            if os.path.exists(target):
-                self.log(f"Audio name already exists, kept: {name}", level="WARNING")
-                continue
-            os.rename(os.path.join(folder, name), target)
-            self.log(f"Audio renamed: {fixed}")
+                if os.path.exists(target):
+                    # Already downloaded in a previous run
+                    os.remove(source)
+                    self.log(f"Audio already exists, duplicate removed: {found[0]}")
+                else:
+                    os.rename(source, target)
+                    self.log(f"Audio renamed: {os.path.basename(target)}")
+                return
+            except OSError as e:
+                if attempt == 0:
+                    time.sleep(1)  # e.g. antivirus still scanning the file
+                else:
+                    self.log(f"Could not rename audio {found[0]}", e, level="WARNING")
 
     def parse_course_page(self) -> dict:
         """
@@ -621,14 +669,6 @@ class CourseScraper:
             "sections": sections,
         }
 
-    @staticmethod
-    def _title_key(text: str) -> str:
-        """Title without number, accents and punctuation, to compare names."""
-        text = re.sub(r"^\s*\d+\s*[._-]*\s*", "", text)
-        text = unicodedata.normalize("NFD", text.lower())
-        text = "".join(c for c in text if not unicodedata.combining(c))
-        return re.sub(r"[^a-z0-9]", "", text)
-
     def write_course_index(self, course_dir: str, info: dict) -> bool:
         """
         Write COURSE_INTRO_FILENAME in the course folder: link, presentation,
@@ -636,11 +676,12 @@ class CourseScraper:
         The "0" in the name makes it the first file of the folder.
         """
         try:
-            legacy = os.path.join(course_dir, LEGACY_COURSE_INTRO_FILENAME)
-            if os.path.exists(legacy):
-                os.remove(legacy)
+            for legacy_name in LEGACY_COURSE_INTRO_FILENAMES:
+                legacy = os.path.join(course_dir, legacy_name)
+                if os.path.exists(legacy):
+                    os.remove(legacy)
 
-            names = sorted(os.listdir(course_dir))
+            names = sorted(os.listdir(course_dir), key=self.natural_key)
             texts = [
                 n for n in names if n.endswith(".md") and n != COURSE_INTRO_FILENAME
             ]
@@ -648,22 +689,23 @@ class CourseScraper:
             materials_dir = os.path.join(course_dir, MATERIALS_DIR)
             materials = (
                 sorted(
-                    n
-                    for n in os.listdir(materials_dir)
-                    if os.path.isfile(os.path.join(materials_dir, n))
+                    (
+                        n
+                        for n in os.listdir(materials_dir)
+                        if os.path.isfile(os.path.join(materials_dir, n))
+                    ),
+                    key=self.natural_key,
                 )
                 if os.path.isdir(materials_dir)
                 else []
             )
 
             def link(label: str, path: str) -> str:
+                label = label.replace("[", "(").replace("]", ")")
                 return f"[{label}]({quote(path)})"
 
-            # Audio of a class: only when its name is the title of the class
-            audio_by_title: dict[str, list[str]] = {}
-            for audio in audios:
-                key = self._title_key(os.path.splitext(audio)[0])
-                audio_by_title.setdefault(key, []).append(audio)
+            # The audio of a class has the same name as its text
+            audio_by_stem = {os.path.splitext(a)[0]: a for a in audios}
 
             url = info["url"]
             course = info["course"]
@@ -706,9 +748,9 @@ class CourseScraper:
                     )
                     if lesson["duration"]:
                         entry += f" · {lesson['duration']}"
-                    matches = audio_by_title.get(self._title_key(lesson["name"]), [])
-                    if len(matches) == 1:
-                        entry += f" · {link('áudio', matches[0])}"
+                    audio = audio_by_stem.get(os.path.splitext(text_name)[0])
+                    if audio:
+                        entry += f" · {link('áudio', audio)}"
                     lines.append(f"- {entry}")
                 parts.append("\n".join(lines))
 
@@ -757,9 +799,14 @@ class CourseScraper:
             except:
                 pass
 
-        self.download_class_audio()
+        # Let a download of the previous class finish before taking the snapshot
+        self.wait_for_downloads(self.current_download_dir, timeout=120)
+        files_before = set(os.listdir(self.current_download_dir))
+        audio_started = self.download_class_audio()
         text_saved = self.download_class_summary(class_num, class_name)
         self.download_class_downloadables(class_name)
+        if audio_started:
+            self.rename_new_audio(self.current_download_dir, files_before, class_name)
         return text_saved
 
     def get_all_classes_links(self, course_url: str) -> list[tuple[str, str]]:
@@ -930,7 +977,6 @@ class CourseScraper:
                 self.download_class_downloadables(class_info[0])
                 time.sleep(1)
 
-        self.fix_audio_filenames(course_dir)
         self.write_course_index(course_dir, course_info)
 
         if text_failures:
@@ -1059,7 +1105,6 @@ class CourseScraper:
                     if not self.download_class_summary(number, class_name):
                         failed.append(f"{course_name}: {class_name}")
                     time.sleep(1)
-                self.fix_audio_filenames(course_dir)
                 if not self.write_course_index(course_dir, course_info):
                     failed.append(f"{course_name}: course presentation")
             except Exception as e:

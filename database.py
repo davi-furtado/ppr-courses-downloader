@@ -314,7 +314,12 @@ class CourseImporter:
         txt_files = [
             f
             for f in course_path.glob("*.md")
-            if f.name != "0. Apresentação_do_curso.md"
+            if f.name
+            not in (
+                "0. Apresentação do curso.md",
+                "0. Apresentação_do_curso.md",
+                "Apresentação_do_curso.md",
+            )
         ]
         mp3_files = list(course_path.glob("*.mp3"))
 
