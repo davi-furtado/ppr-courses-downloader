@@ -18,7 +18,7 @@ import json
 import os
 import shutil
 from typing import Literal
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 import questionary
 
@@ -37,7 +37,8 @@ STAGING_DIR = ".downloading"
 MATERIALS_MARKER = ".materials"
 
 # Presentation of a course, saved in its folder
-COURSE_INTRO_FILENAME = "Apresentação_do_curso.md"
+COURSE_INTRO_FILENAME = "0. Apresentação_do_curso.md"
+LEGACY_COURSE_INTRO_FILENAME = "Apresentação_do_curso.md"
 
 CourseStatus = Literal["new", "partial", "complete"]
 ExistingPolicy = Literal["resume", "replace_all", "ask"]
@@ -553,33 +554,119 @@ class CourseScraper:
             os.rename(os.path.join(folder, name), target)
             self.log(f"Audio renamed: {fixed}")
 
-    def download_course_intro(self, course_dir: str) -> bool:
+    def parse_course_page(self) -> dict:
         """
-        Save the presentation of the course (shown on the course page, which
-        must be the one open in the browser) as COURSE_INTRO_FILENAME.
+        Read the course page that is open in the browser: title, link,
+        presentation text and the sections with their classes.
         """
-        path = os.path.join(course_dir, COURSE_INTRO_FILENAME)
-        if os.path.exists(path):
-            return True
-        try:
-            url = self.driver.current_url
-            soup = BeautifulSoup(self.driver.page_source, "html.parser")
-            content_element = soup.select_one(".course-description-content")
-            if not content_element:
-                self.log("Course presentation not found", level="WARNING")
-                return False
+        url = self.driver.current_url
+        soup = BeautifulSoup(self.driver.page_source, "html.parser")
 
-            title_element = soup.select_one(".banner__title")
-            course = title_element.get_text(strip=True) if title_element else ""
-            summary_element = soup.select_one("p.banner__description")
-            summary = (
+        title_element = soup.select_one(".banner__title")
+        summary_element = soup.select_one("p.banner__description")
+        content_element = soup.select_one(".course-description-content")
+
+        def read_lesson(link) -> dict:
+            name_element = link.select_one(".class__title")
+            duration_element = link.select_one(".class__duration")
+            return {
+                "name": (
+                    " ".join(name_element.get_text(" ").split()) if name_element else ""
+                ),
+                "url": urljoin(url, link.get("href", "")),
+                "duration": (
+                    duration_element.get_text(strip=True) if duration_element else ""
+                ),
+            }
+
+        # The classes of a section are inside its "category" block; courses
+        # without sections have the classes directly in the list
+        sections: list[dict] = []
+        container = soup.select_one("#classes")
+        for element in container.find_all(True, recursive=False) if container else []:
+            element_classes = element.get("class", [])
+            if "category" in element_classes:
+                section_title = element.select_one(".category__title")
+                section_duration = element.select_one(".category__duration")
+                sections.append(
+                    {
+                        "title": (
+                            section_title.get_text(strip=True) if section_title else ""
+                        ),
+                        "duration": (
+                            section_duration.get_text(strip=True)
+                            if section_duration
+                            else ""
+                        ),
+                        "lessons": [
+                            read_lesson(link)
+                            for link in element.find_all("a", class_="class")
+                        ],
+                    }
+                )
+            elif element.name == "a" and "class" in element_classes:
+                if not sections or sections[-1]["title"]:
+                    sections.append({"title": "", "duration": "", "lessons": []})
+                sections[-1]["lessons"].append(read_lesson(element))
+
+        return {
+            "url": url,
+            "course": title_element.get_text(strip=True) if title_element else "",
+            "summary": (
                 self.html_to_markdown(summary_element, url) if summary_element else ""
-            )
-            content = self.html_to_markdown(content_element, url)
-            if not content and not summary:
-                self.log("Course presentation is empty", level="WARNING")
-                return False
+            ),
+            "content": (
+                self.html_to_markdown(content_element, url) if content_element else ""
+            ),
+            "sections": sections,
+        }
 
+    @staticmethod
+    def _title_key(text: str) -> str:
+        """Title without number, accents and punctuation, to compare names."""
+        text = re.sub(r"^\s*\d+\s*[._-]*\s*", "", text)
+        text = unicodedata.normalize("NFD", text.lower())
+        text = "".join(c for c in text if not unicodedata.combining(c))
+        return re.sub(r"[^a-z0-9]", "", text)
+
+    def write_course_index(self, course_dir: str, info: dict) -> bool:
+        """
+        Write COURSE_INTRO_FILENAME in the course folder: link, presentation,
+        table of contents (sections and classes) and the files of the course.
+        The "0" in the name makes it the first file of the folder.
+        """
+        try:
+            legacy = os.path.join(course_dir, LEGACY_COURSE_INTRO_FILENAME)
+            if os.path.exists(legacy):
+                os.remove(legacy)
+
+            names = sorted(os.listdir(course_dir))
+            texts = [
+                n for n in names if n.endswith(".md") and n != COURSE_INTRO_FILENAME
+            ]
+            audios = [n for n in names if n.endswith(".mp3")]
+            materials_dir = os.path.join(course_dir, MATERIALS_DIR)
+            materials = (
+                sorted(
+                    n
+                    for n in os.listdir(materials_dir)
+                    if os.path.isfile(os.path.join(materials_dir, n))
+                )
+                if os.path.isdir(materials_dir)
+                else []
+            )
+
+            def link(label: str, path: str) -> str:
+                return f"[{label}]({quote(path)})"
+
+            # Audio of a class: only when its name is the title of the class
+            audio_by_title: dict[str, list[str]] = {}
+            for audio in audios:
+                key = self._title_key(os.path.splitext(audio)[0])
+                audio_by_title.setdefault(key, []).append(audio)
+
+            url = info["url"]
+            course = info["course"]
             parts = [
                 "\n".join(
                     [
@@ -594,14 +681,52 @@ class CourseScraper:
             ]
             if course:
                 parts.append(f"**Curso:** {course}")
-            if summary:
-                parts.append(summary)
-            if content:
+            parts.append(f"**Link do curso:** <{url}>")
+            if info["summary"]:
+                parts.append(info["summary"])
+            if info["content"]:
                 parts.append("---")
-                parts.append(content)
-            with open(path, "w", encoding="utf-8") as f:
+                parts.append(info["content"])
+
+            if info["sections"]:
+                parts.append("## Sumário")
+            for section in info["sections"]:
+                if section["title"]:
+                    heading = f"### {section['title']}"
+                    if section["duration"]:
+                        heading += f" ({section['duration']})"
+                    parts.append(heading)
+                lines = []
+                for lesson in section["lessons"]:
+                    text_name = self.class_text_filename(lesson["name"])
+                    entry = (
+                        link(lesson["name"], text_name)
+                        if text_name in texts
+                        else lesson["name"]
+                    )
+                    if lesson["duration"]:
+                        entry += f" · {lesson['duration']}"
+                    matches = audio_by_title.get(self._title_key(lesson["name"]), [])
+                    if len(matches) == 1:
+                        entry += f" · {link('áudio', matches[0])}"
+                    lines.append(f"- {entry}")
+                parts.append("\n".join(lines))
+
+            parts.append("## Arquivos do curso")
+            for heading, files, prefix in (
+                (f"Textos ({len(texts)})", texts, ""),
+                (f"Áudios ({len(audios)})", audios, ""),
+                (f"Materiais ({len(materials)})", materials, MATERIALS_DIR + "/"),
+            ):
+                if files:
+                    parts.append(f"### {heading}")
+                    parts.append("\n".join(f"- {link(n, prefix + n)}" for n in files))
+
+            with open(
+                os.path.join(course_dir, COURSE_INTRO_FILENAME), "w", encoding="utf-8"
+            ) as f:
                 f.write("\n\n".join(parts) + "\n")
-            self.log("Course presentation saved", level="SUCCESS")
+            self.log("Course presentation and index saved", level="SUCCESS")
             return True
         except Exception as e:
             self.log("Could not save the course presentation", e, level="ERROR")
@@ -768,7 +893,7 @@ class CourseScraper:
         self.set_download_dir(course_dir)
 
         classes_info = self.get_all_classes_links(course_url)
-        self.download_course_intro(course_dir)
+        course_info = self.parse_course_page()
 
         # (position in the course, class info) of the classes still to download
         all_classes = list(enumerate(classes_info, start=1))
@@ -805,6 +930,9 @@ class CourseScraper:
                 self.download_class_downloadables(class_info[0])
                 time.sleep(1)
 
+        self.fix_audio_filenames(course_dir)
+        self.write_course_index(course_dir, course_info)
+
         if text_failures:
             # No completion marker: the course stays "partial" and a resume
             # fetches the missing texts
@@ -814,8 +942,6 @@ class CourseScraper:
                 level="ERROR",
             )
             return
-
-        self.fix_audio_filenames(course_dir)
 
         # Only reached if the loop was not interrupted by an error
         for path in (marker_path, materials_marker):
@@ -923,9 +1049,7 @@ class CourseScraper:
             self.log(f"Course {index}/{len(urls)}: {course_name}")
             try:
                 classes = self.get_all_classes_links(url)
-                self.fix_audio_filenames(course_dir)
-                if not self.download_course_intro(course_dir):
-                    failed.append(f"{course_name}: course presentation")
+                course_info = self.parse_course_page()
                 for number, (class_name, class_url) in enumerate(classes, start=1):
                     filename = self.class_text_filename(class_name)
                     if os.path.exists(os.path.join(course_dir, filename)):
@@ -935,6 +1059,9 @@ class CourseScraper:
                     if not self.download_class_summary(number, class_name):
                         failed.append(f"{course_name}: {class_name}")
                     time.sleep(1)
+                self.fix_audio_filenames(course_dir)
+                if not self.write_course_index(course_dir, course_info):
+                    failed.append(f"{course_name}: course presentation")
             except Exception as e:
                 self.log(f"Course failed: {course_name}", e, level="ERROR")
                 failed.append(f"{course_name}: course")

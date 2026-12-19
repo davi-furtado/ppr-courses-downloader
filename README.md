@@ -23,7 +23,9 @@ It consists of the following components:
   + *All platform courses*
 - ✔ Save the lesson text as markdown (`.md`) files, keeping the formatting of the
   site (bold, italic, quotes, links), with the lesson title and the course
-- ✔ Save the presentation of each course (`Apresentação_do_curso.md`)
+- ✔ Save the presentation of each course as `0. Apresentação_do_curso.md` (first
+  file of the folder): course link, presentation text, table of contents with
+  sections and classes, and the list of the files of the course
 - ✔ Fix the accents of the audio file names (`Ce-CC-81u` becomes `Céu`)
 - ✔ `--texts-only` mode: downloads only the missing lesson texts of an already
   downloaded folder
