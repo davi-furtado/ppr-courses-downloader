@@ -310,7 +310,10 @@ class CourseImporter:
         course_id = self.db.add_course(course_name, course_slug)
 
         # Find all text and audio files
-        txt_files = list(course_path.glob("*.md"))
+        # The course presentation is not a lesson
+        txt_files = [
+            f for f in course_path.glob("*.md") if f.name != "Apresentação_do_curso.md"
+        ]
         mp3_files = list(course_path.glob("*.mp3"))
 
         # Create a mapping of lesson numbers to files

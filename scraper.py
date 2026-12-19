@@ -13,6 +13,7 @@ from datetime import datetime
 
 import time
 import hashlib
+import unicodedata
 import json
 import os
 import shutil
@@ -34,6 +35,9 @@ MATERIALS_DIR = "materiais"
 STAGING_DIR = ".downloading"
 # Written inside a course folder when the materials of all its classes were processed
 MATERIALS_MARKER = ".materials"
+
+# Presentation of a course, saved in its folder
+COURSE_INTRO_FILENAME = "Apresentação_do_curso.md"
 
 CourseStatus = Literal["new", "partial", "complete"]
 ExistingPolicy = Literal["resume", "replace_all", "ask"]
@@ -515,6 +519,94 @@ class CourseScraper:
             self.log("Error downloading class summary", e, level="ERROR")
             return False
 
+    @staticmethod
+    def decode_audio_filename(name: str) -> str:
+        """
+        Chrome saves the audio with the name sent by the server, where the
+        accents come as UTF-8 bytes written "-CC-A7" ("Tentac-CC-A7a-CC-83o").
+        Turn them back into characters ("Tentação").
+        """
+
+        def decode(match: re.Match[str]) -> str:
+            raw = bytes.fromhex(match.group().replace("-", ""))
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                return match.group()
+            return text if raw[0] >= 0xC2 else match.group()
+
+        fixed = re.sub(r"(?:-[0-9A-F]{2})+", decode, name)
+        return unicodedata.normalize("NFC", fixed)
+
+    def fix_audio_filenames(self, folder: str) -> None:
+        """Fix the accents of the audio names in the folder."""
+        for name in os.listdir(folder):
+            if not name.endswith(".mp3"):
+                continue
+            fixed = self.decode_audio_filename(name)
+            if fixed == name:
+                continue
+            target = os.path.join(folder, fixed)
+            if os.path.exists(target):
+                self.log(f"Audio name already exists, kept: {name}", level="WARNING")
+                continue
+            os.rename(os.path.join(folder, name), target)
+            self.log(f"Audio renamed: {fixed}")
+
+    def download_course_intro(self, course_dir: str) -> bool:
+        """
+        Save the presentation of the course (shown on the course page, which
+        must be the one open in the browser) as COURSE_INTRO_FILENAME.
+        """
+        path = os.path.join(course_dir, COURSE_INTRO_FILENAME)
+        if os.path.exists(path):
+            return True
+        try:
+            url = self.driver.current_url
+            soup = BeautifulSoup(self.driver.page_source, "html.parser")
+            content_element = soup.select_one(".course-description-content")
+            if not content_element:
+                self.log("Course presentation not found", level="WARNING")
+                return False
+
+            title_element = soup.select_one(".banner__title")
+            course = title_element.get_text(strip=True) if title_element else ""
+            summary_element = soup.select_one("p.banner__description")
+            summary = (
+                self.html_to_markdown(summary_element, url) if summary_element else ""
+            )
+            content = self.html_to_markdown(content_element, url)
+            if not content and not summary:
+                self.log("Course presentation is empty", level="WARNING")
+                return False
+
+            parts = [
+                "\n".join(
+                    [
+                        "---",
+                        f"titulo: {json.dumps('Apresentação do curso', ensure_ascii=False)}",
+                        f"curso: {json.dumps(course, ensure_ascii=False)}",
+                        f"url: {json.dumps(url)}",
+                        "---",
+                    ]
+                ),
+                "# Apresentação do curso",
+            ]
+            if course:
+                parts.append(f"**Curso:** {course}")
+            if summary:
+                parts.append(summary)
+            if content:
+                parts.append("---")
+                parts.append(content)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n\n".join(parts) + "\n")
+            self.log("Course presentation saved", level="SUCCESS")
+            return True
+        except Exception as e:
+            self.log("Could not save the course presentation", e, level="ERROR")
+            return False
+
     def get_class_material(
         self,
         class_info: tuple[str, str],
@@ -676,6 +768,7 @@ class CourseScraper:
         self.set_download_dir(course_dir)
 
         classes_info = self.get_all_classes_links(course_url)
+        self.download_course_intro(course_dir)
 
         # (position in the course, class info) of the classes still to download
         all_classes = list(enumerate(classes_info, start=1))
@@ -721,6 +814,8 @@ class CourseScraper:
                 level="ERROR",
             )
             return
+
+        self.fix_audio_filenames(course_dir)
 
         # Only reached if the loop was not interrupted by an error
         for path in (marker_path, materials_marker):
@@ -828,6 +923,9 @@ class CourseScraper:
             self.log(f"Course {index}/{len(urls)}: {course_name}")
             try:
                 classes = self.get_all_classes_links(url)
+                self.fix_audio_filenames(course_dir)
+                if not self.download_course_intro(course_dir):
+                    failed.append(f"{course_name}: course presentation")
                 for number, (class_name, class_url) in enumerate(classes, start=1):
                     filename = self.class_text_filename(class_name)
                     if os.path.exists(os.path.join(course_dir, filename)):
