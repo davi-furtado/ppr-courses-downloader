@@ -4,3 +4,7 @@ __pycache__/
 cookies.json
 courses.db
 downloads/
+build/
+dist/
+*.spec
+settings.json

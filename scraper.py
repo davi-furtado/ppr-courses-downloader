@@ -12,11 +12,13 @@ import re
 from datetime import datetime
 
 import time
+import threading
 import hashlib
 import unicodedata
 import json
 import os
 import shutil
+from collections.abc import Callable
 from typing import Literal
 from urllib.parse import quote, urljoin, urlparse
 
@@ -48,15 +50,41 @@ CourseStatus = Literal["new", "partial", "complete"]
 ExistingPolicy = Literal["resume", "replace_all", "ask"]
 
 
+class DownloadStopped(Exception):
+    """The user asked to stop (or cancelled the login)."""
+
+
 class CourseScraper:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        base_download_dir: str | None = None,
+        cookies_file: str = "cookies.json",
+        on_log: Callable[[str], None] | None = None,
+        on_progress: Callable[[float, str], None] | None = None,
+        credentials_provider: Callable[[], tuple[str, str] | None] | None = None,
+        stop_event: threading.Event | None = None,
+        keep_browser_open: bool = True,
+        debug_mode: bool = True,
+    ) -> None:
+        """
+        base_download_dir: folder of the courses (default: ./downloads).
+        on_log / on_progress / credentials_provider / stop_event let a graphical
+        interface follow, answer and stop the work; without them the scraper
+        prints and asks in the terminal.
+        """
+        self.on_log = on_log
+        self.on_progress = on_progress
+        self.credentials_provider = credentials_provider
+        self.stop_event = stop_event
+        # (index of the current item, number of items) used to report progress
+        self.progress_slot: tuple[int, int] = (0, 1)
         self.MAX_WAIT_TIME: int = 10
         self.MIN_WAIT_TIME: int = 3
-        self.DEBUG_MODE: bool = True
+        self.DEBUG_MODE: bool = debug_mode
         self.email: str = ""
         self.password: str = ""
 
-        self.base_download_dir: str = os.path.abspath("downloads")
+        self.base_download_dir: str = os.path.abspath(base_download_dir or "downloads")
         self.current_download_dir: str = (
             self.base_download_dir
         )  # Track current download directory
@@ -79,10 +107,10 @@ class CourseScraper:
             },
         )
         # Keep the browser open (on the courses page) when the script finishes
-        chrome_options.add_experimental_option("detach", True)
+        chrome_options.add_experimental_option("detach", keep_browser_open)
 
         self.driver: webdriver.Chrome = webdriver.Chrome(options=chrome_options)
-        self.cookies_file: str = "cookies.json"
+        self.cookies_file: str = cookies_file
         # materials folder -> hashes of the pdfs it already holds
         self._material_hashes: dict[str, set[str]] = {}
 
@@ -129,6 +157,9 @@ class CourseScraper:
         if self.DEBUG_MODE:
             print(log_message)
 
+        if self.on_log:
+            self.on_log(log_message)
+
         # Save to file
         try:
             with open(self.log_file, "a", encoding="utf-8") as f:
@@ -137,13 +168,39 @@ class CourseScraper:
             print(f"Error saving log: {e}")
 
     def ask_credentials(self) -> None:
-        """Ask for email and password in the terminal (password is hidden)."""
+        """Ask for email and password (in the interface, or in the terminal)."""
+        if self.credentials_provider:
+            credentials = self.credentials_provider()
+            if not credentials or not all(credentials):
+                raise DownloadStopped("Login cancelado.")
+            self.email, self.password = credentials
+            return
         email: str | None = questionary.text("Email:").ask()
         password: str | None = questionary.password("Senha:").ask()
         if not email or not password:  # None means the prompt was cancelled
             raise SystemExit("Login cancelado.")
         self.email = email
         self.password = password
+
+    def check_stop(self) -> None:
+        """Raise DownloadStopped if the user asked to stop."""
+        if self.stop_event and self.stop_event.is_set():
+            raise DownloadStopped("Stopped by the user")
+
+    def report_progress(self, done: int, total: int, message: str) -> None:
+        """Overall progress (0 to 1) from the current item and the work in it."""
+        if not self.on_progress:
+            return
+        index, count = self.progress_slot
+        overall = (index + done / max(total, 1)) / max(count, 1)
+        self.on_progress(min(overall, 1.0), message)
+
+    def close(self) -> None:
+        """Close the browser."""
+        try:
+            self.driver.quit()
+        except Exception:
+            pass
 
     def save_cookies(self) -> None:
         """Store cookies to JSON file"""
@@ -960,6 +1017,12 @@ class CourseScraper:
 
         text_failures: list[str] = []
         for position, (index, class_info) in enumerate(pending, start=1):
+            self.check_stop()
+            self.report_progress(
+                position - 1,
+                len(pending),
+                f"{course_name}: class {index}/{len(classes_info)}",
+            )
             self.log(f"Processing class {index}/{len(classes_info)}")
             if not self.get_class_material(
                 class_info, index, first_time=(position == 1)
@@ -972,6 +1035,7 @@ class CourseScraper:
             for index, class_info in all_classes:
                 if index in pending_indexes:
                     continue  # already got its materials above
+                self.check_stop()
                 self.log(f"Fetching materials of class {index}/{len(classes_info)}")
                 self.driver.get(class_info[1])
                 self.download_class_downloadables(class_info[0])
@@ -1022,10 +1086,22 @@ class CourseScraper:
         self.log(f"Found {len(urls)} courses", level="SUCCESS")
         return urls
 
-    def download_all_courses(self, courses_url: str = COURSES_URL) -> None:
-        """Download all courses from platform"""
+    def download_all_courses(
+        self,
+        courses_url: str = COURSES_URL,
+        policy: ExistingPolicy | None = None,
+        course_urls: list[str] | None = None,
+    ) -> None:
+        """
+        Download all courses from platform (or only course_urls).
+        policy: what to do with existing courses; asked in the terminal if None.
+        """
         self.log("Starting download of all courses")
-        raw_urls = self.get_all_courses_links(courses_url)
+        raw_urls: list[str | None] = (
+            list(course_urls)
+            if course_urls
+            else self.get_all_courses_links(courses_url)
+        )
 
         try:
             enable_cookies_button = WebDriverWait(
@@ -1046,11 +1122,15 @@ class CourseScraper:
         existing = [
             name for name, _ in courses if self.get_course_status(name) != "new"
         ]
-        policy: ExistingPolicy = "replace_all"
-        if existing:
-            policy = self.ask_existing_policy(len(existing))
+        if policy is None:
+            policy = "replace_all"
+            if existing:
+                policy = self.ask_existing_policy(len(existing))
 
         for index, (course_name, url) in enumerate(courses, start=1):
+            self.check_stop()
+            self.progress_slot = (index - 1, len(courses))
+            self.report_progress(0, 1, f"Course {index}/{len(courses)}: {course_name}")
             status = self.get_course_status(course_name)
             if status != "new" and self.should_skip_existing(
                 policy, course_name, status
@@ -1068,18 +1148,27 @@ class CourseScraper:
 
         self.log("All courses download completed!", level="SUCCESS")
 
-    def download_texts_only(self, courses_url: str = COURSES_URL) -> None:
+    def download_texts_only(
+        self,
+        courses_url: str = COURSES_URL,
+        course_urls: list[str] | None = None,
+    ) -> None:
         """
         Download only the markdown text of the classes that do not have it yet,
         in every course. Audio, pdfs and the completion markers are not touched,
         so it can be run over a folder that was already downloaded.
         """
         self.log("Starting download of the class texts only")
-        urls = [u for u in self.get_all_courses_links(courses_url) if u]
+        urls = [
+            u for u in (course_urls or self.get_all_courses_links(courses_url)) if u
+        ]
 
         failed: list[str] = []
         for index, url in enumerate(urls, start=1):
+            self.check_stop()
+            self.progress_slot = (index - 1, len(urls))
             course_name = self.course_name_from_url(url)
+            self.report_progress(0, 1, f"Course {index}/{len(urls)}: {course_name}")
             course_dir = self.course_dir_for(course_name)
 
             # Courses not fully downloaded must go through the normal download,
@@ -1097,6 +1186,12 @@ class CourseScraper:
                 classes = self.get_all_classes_links(url)
                 course_info = self.parse_course_page()
                 for number, (class_name, class_url) in enumerate(classes, start=1):
+                    self.check_stop()
+                    self.report_progress(
+                        number - 1,
+                        len(classes),
+                        f"{course_name}: class {number}/{len(classes)}",
+                    )
                     filename = self.class_text_filename(class_name)
                     if os.path.exists(os.path.join(course_dir, filename)):
                         continue
@@ -1107,6 +1202,8 @@ class CourseScraper:
                     time.sleep(1)
                 if not self.write_course_index(course_dir, course_info):
                     failed.append(f"{course_name}: course presentation")
+            except DownloadStopped:
+                raise
             except Exception as e:
                 self.log(f"Course failed: {course_name}", e, level="ERROR")
                 failed.append(f"{course_name}: course")

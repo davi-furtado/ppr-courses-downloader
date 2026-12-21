@@ -8,6 +8,9 @@ It consists of the following components:
 
 1. **Downloader CLI (`main.py`):** Entry point for downloading courses. It uses
    the scraper class to log in and fetch the content.
+1. **Graphical interface (`interface.py`):** A desktop window (CustomTkinter)
+   to paste course links, choose the folder, follow the progress and stop the
+   download. It can be packaged as a single Windows `.exe`.
 2. **Scraper (`scraper.py`):** The `CourseScraper` class. It automates the
    download of audio and text summaries using Selenium.
 3. **Database Manager (`database.py`):** Indexes downloaded content into a
@@ -78,6 +81,38 @@ profile is selected automatically.
 > [!WARNING]
 > `cookies.json` gives access to your account without a password. Keep it
 > private and never commit it (it should be listed in `.gitignore`).
+
+## Usage: 0. Graphical interface
+
+```bash
+uv run interface.py
+```
+
+- **Course links:** one per line (`https://padrepauloricardo.org/cursos/...`).
+  Leave it empty to download all courses.
+- **Download:** `Everything` (texts, audio and materials) or `Texts only`
+  (only the missing Markdown texts and the course index, on courses that are
+  already complete).
+- **Existing courses:** `Continue and skip` keeps what you already have and
+  downloads only what is missing; `Replace` deletes the existing course
+  folders and downloads them again (asks for confirmation).
+- **Save to:** the folder of the courses. It is remembered in `settings.json`
+  next to the program.
+- **Stop:** finishes the current step and stops. Courses left unfinished are
+  resumed by the next run with `Continue and skip`.
+
+If there is no valid `cookies.json` next to the program, a window asks for your
+e-mail and password (used only to sign in, never saved). Chrome must be
+installed.
+
+### Packaging the executable
+
+```bash
+uv run pyinstaller --noconsole --onefile --clean --name ppr-courses-downloader --icon assets/icon.ico --collect-all customtkinter --collect-all selenium interface.py
+```
+
+The program is created at `dist\ppr-courses-downloader.exe`. `cookies.json` and
+`settings.json` are kept in the same folder as the `.exe`.
 
 ## Usage: 1. Downloading Content
 
